@@ -58,7 +58,7 @@ export async function writeSyncLog(opts: {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (resp.ok) {
-      await resp.body?.cancel();
+      await resp.body?.cancel().catch(() => undefined);
       console.log("Sync log entry written ✓");
     } else {
       console.warn(`Failed to write sync_log: ${resp.status} ${await resp.text()}`);
@@ -123,7 +123,7 @@ export async function uploadChunks(opts: {
           break;
         }
 
-        await resp.body?.cancel();
+        await resp.body?.cancel().catch(() => undefined);
         totalAdded += chunk.length;
         opts.onChunkAdded?.(chunk.length);
         console.log(`Uploaded ${totalAdded}/${opts.entries.length} (chunk ${chunkNum}/${totalChunks})`);

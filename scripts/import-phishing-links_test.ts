@@ -354,3 +354,47 @@ Deno.test("runPhishingLinksImport writes a failed sync_log row on empty feed wit
   assertEquals(syncLogs[0].status, "failed");
   assertEquals(syncLogs[0].error, "Empty feed: 0 entries parsed");
 });
+
+Deno.test("runPhishingLinksImport counts an HTTP 200 chunk without retrying when resp.body.cancel rejects", async () => {
+  const syncLogs: Record<string, unknown>[] = [];
+  let upsertCalls = 0;
+
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url === LINKS_URL) return new Response("https://a.example/1\n", { status: 200 });
+    if (url.endsWith("/rest/v1/rpc/bulk_upsert_threats")) {
+      upsertCalls++;
+      const erroredBody = new ReadableStream({
+        start(controller) {
+          controller.error(new Error("stream teardown failed"));
+        },
+      });
+      return new Response(erroredBody, { status: 200 });
+    }
+    if (url.endsWith("/rest/v1/sync_log")) {
+      syncLogs.push(JSON.parse(String(init?.body)));
+      return new Response("", { status: 201 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+
+  await runPhishingLinksImport({
+    supabaseUrl: "https://db.example",
+    supabaseKey: "test-key",
+    fetch: fakeFetch,
+    leases: {
+      acquire: () =>
+        Promise.resolve({
+          held: true,
+          lease: { supported: true, renew: () => Promise.resolve("held"), release: () => Promise.resolve() },
+        }),
+    },
+    deltaStore: { load: () => Promise.resolve(null), clear: () => Promise.resolve(true), save: () => Promise.resolve(true) },
+    sleep: () => Promise.resolve(),
+  });
+
+  assertEquals(upsertCalls, 1);
+  assertEquals(syncLogs.length, 1);
+  assertEquals(syncLogs[0].status, "success");
+  assertEquals(syncLogs[0].entries_added, 1);
+});

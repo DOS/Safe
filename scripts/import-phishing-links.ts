@@ -80,7 +80,7 @@ export async function runPhishingLinksImport(opts: PhishingLinksImportOptions): 
       console.log("Fetching phishing-links-ACTIVE.txt (65MB)...");
       const res = await doFetch(feedUrl, { signal: AbortSignal.timeout(300000) });
       if (!res.ok) {
-        await res.body?.cancel();
+        await res.body?.cancel().catch(() => undefined);
         throw new Error(`Fetch failed: ${res.status}`);
       }
 

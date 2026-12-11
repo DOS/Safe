@@ -50,7 +50,7 @@ export async function runHageziImport(opts: HageziImportOptions): Promise<void> 
       console.log("Fetching HaGeZi TIF domains list...");
       const res = await doFetch(feedUrl, { signal: AbortSignal.timeout(120000) });
       if (!res.ok) {
-        await res.body?.cancel();
+        await res.body?.cancel().catch(() => undefined);
         throw new Error(`Fetch failed: ${res.status}`);
       }
 
