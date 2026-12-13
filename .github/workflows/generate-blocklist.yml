@@ -11,6 +11,10 @@ on:
     types: [completed]
   workflow_dispatch: {}
 
+concurrency:
+  group: generate-blocklist
+  cancel-in-progress: false
+
 jobs:
   generate:
     name: Generate & upload blocklist

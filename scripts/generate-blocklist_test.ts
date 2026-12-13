@@ -141,9 +141,43 @@ Deno.test('sorted entries + level-9 gzip compresses significantly smaller than u
     })
   }
 
-  // Baseline: unsorted entries compressed with Web CompressionStream('gzip').
-  const unsortedDomains = domainRows.map((r) => ({ d: r.entity_value!, c: r.category!, s: r.source ?? null }))
-  const unsortedPhones = phoneRows.map((r) => ({ p: r.entity_value!, n: r.name ?? null, c: r.category!, r: r.risk_score ?? 50 }))
+  // New pipeline: sorted entries + node:zlib level 9.
+  const sortedPhones = buildPhoneEntries(phoneRows)
+  const sortedDomains = buildDomainEntries(domainRows)
+
+  // Baseline 1: unsorted heap-order entries compressed with Web CompressionStream('gzip').
+  // Deduplicate identically via Maps in insertion order so both payloads carry the exact same entry set.
+  const domainEntryByKey = new Map(sortedDomains.map((e) => [e.d, e]))
+  const phoneEntryByKey = new Map(sortedPhones.map((e) => [e.p, e]))
+  const seenDomains = new Set<string>()
+  const unsortedDomains = domainRows
+    .map((r) => r.entity_value!.toLowerCase())
+    .filter((d) => {
+      if (seenDomains.has(d) || !domainEntryByKey.has(d)) return false
+      seenDomains.add(d)
+      return true
+    })
+    .map((d) => domainEntryByKey.get(d)!)
+  const seenPhones = new Set<string>()
+  const unsortedPhones = phoneRows
+    .map((r) => r.entity_value!)
+    .filter((p) => {
+      if (seenPhones.has(p) || !phoneEntryByKey.has(p)) return false
+      seenPhones.add(p)
+      return true
+    })
+    .map((p) => phoneEntryByKey.get(p)!)
+
+  // Baseline 2: previous block-range generator ordering (sorted by value, then source) + Web CompressionStream.
+  const prevOrderDomains = [...sortedDomains].sort((a, b) =>
+    a.d !== b.d ? (a.d < b.d ? -1 : 1) : ((a.s ?? '') < (b.s ?? '') ? -1 : (a.s ?? '') > (b.s ?? '') ? 1 : 0)
+  )
+  const prevOrderPhones = [...sortedPhones]
+
+  assertEquals(unsortedDomains.length, sortedDomains.length)
+  assertEquals(unsortedPhones.length, sortedPhones.length)
+  assertEquals(prevOrderDomains.length, sortedDomains.length)
+
   const baselineJson = new TextEncoder().encode(JSON.stringify({
     v: 2,
     generated: '2026-12-13T00:00:00.000Z',
@@ -152,9 +186,14 @@ Deno.test('sorted entries + level-9 gzip compresses significantly smaller than u
   }))
   const baselineGz = await gzipWebDefault(baselineJson)
 
-  // New pipeline: sorted entries + node:zlib level 9.
-  const sortedPhones = buildPhoneEntries(phoneRows)
-  const sortedDomains = buildDomainEntries(domainRows)
+  const prevOrderJson = new TextEncoder().encode(JSON.stringify({
+    v: 2,
+    generated: '2026-12-13T00:00:00.000Z',
+    phones: { total: prevOrderPhones.length, entries: prevOrderPhones },
+    domains: { total: prevOrderDomains.length, entries: prevOrderDomains },
+  }))
+  const prevOrderGz = await gzipWebDefault(prevOrderJson)
+
   const sortedJson = new TextEncoder().encode(JSON.stringify({
     v: 2,
     generated: '2026-12-13T00:00:00.000Z',
@@ -163,11 +202,15 @@ Deno.test('sorted entries + level-9 gzip compresses significantly smaller than u
   }))
   const sortedGz = gzipCompress(sortedJson)
 
-  // Must achieve a meaningful compression reduction (>15% smaller on interleaved multi-source input).
-  const ratio = sortedGz.byteLength / baselineGz.byteLength
+  // Must achieve a meaningful compression reduction (>15% smaller than heap order, and strictly smaller than prev order).
+  const ratioVsHeap = sortedGz.byteLength / baselineGz.byteLength
   assert(
-    ratio < 0.85,
-    `Expected sorted level-9 gzip to be >15% smaller than unsorted Web gzip, got ${sortedGz.byteLength} vs ${baselineGz.byteLength} (ratio ${ratio.toFixed(3)})`,
+    ratioVsHeap < 0.85,
+    `Expected sorted level-9 gzip to be >15% smaller than unsorted Web gzip, got ${sortedGz.byteLength} vs ${baselineGz.byteLength} (ratio ${ratioVsHeap.toFixed(3)})`,
+  )
+  assert(
+    sortedGz.byteLength < prevOrderGz.byteLength,
+    `Expected sorted level-9 gzip to beat previous value-sorted Web gzip, got ${sortedGz.byteLength} vs ${prevOrderGz.byteLength}`,
   )
 
   // Verify Web DecompressionStream restores the exact sorted JSON.
@@ -608,7 +651,7 @@ Deno.test('uploadViaTus fails fast on non-retryable 4xx and fails after exhausti
       uploadViaTus('blocklist', 'blocklist.json.gz', makePatternBytes(64), {
         supabaseUrl: 'https://proj.supabase.co',
         supabaseKey: 'key',
-        maxRetries: 1,
+        maxRetries: 0,
         fetch: (_input, init) => {
           if (init?.method === 'POST') {
             return Promise.resolve(
@@ -626,6 +669,71 @@ Deno.test('uploadViaTus fails fast on non-retryable 4xx and fails after exhausti
     'head socket reset',
   )
   assertEquals(headErrPatches, 1)
+
+  // Final permitted PATCH gets 409 when previous 502 actually committed the chunk:
+  // HEAD reconciles completion even though write retry budget is exhausted.
+  let finalConflictPatches = 0
+  let finalConflictHeads = 0
+  await uploadViaTus('blocklist', 'blocklist.json.gz', makePatternBytes(64), {
+    supabaseUrl: 'https://proj.supabase.co',
+    supabaseKey: 'key',
+    tusChunkSizeBytes: 64,
+    maxRetries: 1,
+    fetch: (_input, init) => {
+      if (init?.method === 'POST') {
+        return Promise.resolve(
+          new Response(null, { status: 201, headers: { Location: '/storage/v1/upload/resumable/last-409' } }),
+        )
+      }
+      if (init?.method === 'PATCH') {
+        finalConflictPatches++
+        // First PATCH stores chunk on server then proxy returns 502 (spends only retry);
+        // second (final) PATCH gets 409.
+        return Promise.resolve(new Response('err', { status: finalConflictPatches === 1 ? 502 : 409 }))
+      }
+      if (init?.method === 'HEAD') {
+        finalConflictHeads++
+        return Promise.resolve(new Response(null, { status: 200, headers: { 'Upload-Offset': '64' } }))
+      }
+      throw new Error(`Unexpected ${init?.method}`)
+    },
+    sleep: () => Promise.resolve(),
+  })
+  assertEquals(finalConflictPatches, 2)
+  assertEquals(finalConflictHeads, 1)
+
+  // When retry budget is exhausted and HEAD confirms no progress (offset unchanged), fail without another PATCH.
+  let noProgressPatches = 0
+  let noProgressHeads = 0
+  await assertRejects(
+    () =>
+      uploadViaTus('blocklist', 'blocklist.json.gz', makePatternBytes(64), {
+        supabaseUrl: 'https://proj.supabase.co',
+        supabaseKey: 'key',
+        tusChunkSizeBytes: 64,
+        maxRetries: 0,
+        fetch: (_input, init) => {
+          if (init?.method === 'POST') {
+            return Promise.resolve(
+              new Response(null, { status: 201, headers: { Location: '/storage/v1/upload/resumable/no-prog' } }),
+            )
+          }
+          if (init?.method === 'PATCH') {
+            noProgressPatches++
+            return Promise.resolve(new Response('conflict', { status: 409 }))
+          }
+          if (init?.method === 'HEAD') {
+            noProgressHeads++
+            return Promise.resolve(new Response(null, { status: 200, headers: { 'Upload-Offset': '0' } }))
+          }
+          throw new Error(`Unexpected ${init?.method}`)
+        },
+        sleep: () => Promise.resolve(),
+      }),
+    '409',
+  )
+  assertEquals(noProgressPatches, 1)
+  assertEquals(noProgressHeads, 1)
 })
 
 Deno.test('uploadViaTus retries 423 Locked and recovers from stalled request timeouts', async () => {

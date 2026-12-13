@@ -400,10 +400,9 @@ export async function uploadViaTus(
     }
 
     if (patchOutcome.kind === 'conflict') {
-      if (attempt >= maxRetries) {
-        throw new Error(`TUS PATCH ${path} at offset ${offset} failed: 409 ${patchOutcome.body}`)
-      }
-      attempt++
+      // Always reconcile via read-only HEAD before enforcing the write retry budget:
+      // if the previous timed-out/502 PATCH actually committed bytes (or finished
+      // the upload), HEAD confirms progress without issuing another write.
       let headOutcome:
         | { kind: 'ok'; rawOffset: string | null }
         | { kind: 'retry'; status: number; retryAfter: string | null }
@@ -436,6 +435,7 @@ export async function uploadViaTus(
         })
       } catch (err) {
         if (attempt < maxRetries) {
+          attempt++
           await sleep(computeRetryDelayMs(attempt - 1, null, retryBaseDelayMs))
           continue
         }
@@ -446,6 +446,7 @@ export async function uploadViaTus(
 
       if (headOutcome.kind === 'retry') {
         if (attempt < maxRetries) {
+          attempt++
           await sleep(computeRetryDelayMs(attempt - 1, headOutcome.retryAfter, retryBaseDelayMs))
           continue
         }
@@ -467,8 +468,12 @@ export async function uploadViaTus(
         continue
       }
       if (serverOffset === offset) {
-        await sleep(computeRetryDelayMs(attempt - 1, null, retryBaseDelayMs))
-        continue
+        if (attempt < maxRetries) {
+          attempt++
+          await sleep(computeRetryDelayMs(attempt - 1, null, retryBaseDelayMs))
+          continue
+        }
+        throw new Error(`TUS PATCH ${path} at offset ${offset} failed: 409 ${patchOutcome.body}`)
       }
       throw new Error(
         `TUS HEAD ${path} returned unexpected Upload-Offset ${serverOffset} (expected [${offset}, ${end}])`,
