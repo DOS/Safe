@@ -11,6 +11,10 @@ on:
     types: [completed]
   workflow_dispatch: {}
 
+concurrency:
+  group: generate-blocklist
+  cancel-in-progress: false
+
 jobs:
   generate:
     name: Generate & upload blocklist
@@ -26,7 +30,7 @@ jobs:
           deno-version: v2.x
 
       - name: Test blocklist scripts
-        run: deno test scripts/blocklist-entries_test.ts scripts/blocklist-fetch_test.ts
+        run: deno test scripts/blocklist-entries_test.ts scripts/blocklist-fetch_test.ts scripts/generate-blocklist_test.ts
 
       - name: Generate blocklist files
         run: deno run --allow-net --allow-env scripts/generate-blocklist.ts

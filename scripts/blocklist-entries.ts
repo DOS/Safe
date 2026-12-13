@@ -52,7 +52,11 @@ export function normalizePhone(phone: string): string | null {
   return null
 }
 
-/** One entry per normalized number, keeping the highest risk score. */
+function compareCodePoint(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+/** One entry per normalized number, keeping the highest risk score, sorted by `p`. */
 export function buildPhoneEntries(rows: PhoneRow[]): PhoneEntry[] {
   const phoneMap = new Map<string, PhoneEntry>()
   for (const row of rows) {
@@ -70,10 +74,16 @@ export function buildPhoneEntries(rows: PhoneRow[]): PhoneEntry[] {
       })
     }
   }
-  return Array.from(phoneMap.values())
+  return Array.from(phoneMap.values()).sort((a, b) => compareCodePoint(a.p, b.p))
 }
 
-/** One entry per lowercased domain, first row wins; IPs and short values are skipped. */
+/**
+ * One entry per lowercased domain, first row wins; IPs and short values are skipped.
+ *
+ * Sorted deterministically by `(c, s ?? '', d)` so adjacent entries share category,
+ * source, and domain prefixes inside gzip's 32 KiB sliding window (DOS/DOS.AI#10295)
+ * and `meta.json` checksums stay stable across runs.
+ */
 export function buildDomainEntries(rows: DomainRow[]): DomainEntry[] {
   const domainMap = new Map<string, DomainEntry>()
   for (const row of rows) {
@@ -90,5 +100,11 @@ export function buildDomainEntries(rows: DomainRow[]): DomainEntry[] {
       })
     }
   }
-  return Array.from(domainMap.values())
+  return Array.from(domainMap.values()).sort((a, b) => {
+    const byCategory = compareCodePoint(a.c, b.c)
+    if (byCategory !== 0) return byCategory
+    const bySource = compareCodePoint(a.s ?? '', b.s ?? '')
+    if (bySource !== 0) return bySource
+    return compareCodePoint(a.d, b.d)
+  })
 }

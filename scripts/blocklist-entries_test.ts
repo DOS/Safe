@@ -21,8 +21,8 @@ Deno.test('buildDomainEntries keeps only blocking categories', () => {
       { entity_value: 'fraud.example', category: 'fraud', source: null },
     ]),
     [
-      { d: 'evil.example', c: 'phishing', s: 'feed-a' },
       { d: 'fraud.example', c: 'fraud', s: null },
+      { d: 'evil.example', c: 'phishing', s: 'feed-a' },
     ],
   )
 })
@@ -71,4 +71,47 @@ Deno.test('buildPhoneEntries does not let a legitimate row replace a threat row 
     ]),
     [{ p: '0901234567', n: null, c: 'spam', r: 40 }],
   )
+})
+
+Deno.test('buildPhoneEntries sorts deterministically by p in ASCII code-point order', () => {
+  const rows = [
+    { entity_value: '0999999999', category: 'scam', risk_score: 90 },
+    { entity_value: '0901234567', category: 'spam', risk_score: 50 },
+    { entity_value: '+14155550199', category: 'fraud', risk_score: 80 },
+    { entity_value: '+84912345678', category: 'robocall', risk_score: 60 },
+  ]
+  const forward = buildPhoneEntries(rows)
+  const reversed = buildPhoneEntries([...rows].reverse())
+  assertEquals(
+    forward.map((e) => e.p),
+    ['+14155550199', '0901234567', '0912345678', '0999999999'],
+  )
+  assertEquals(JSON.stringify(forward), JSON.stringify(reversed))
+})
+
+Deno.test('buildDomainEntries sorts deterministically by (c, s ?? "", d)', () => {
+  const rows = [
+    { entity_value: 'zeta.example', category: 'scam', source: 'feed-b' },
+    { entity_value: 'alpha.example', category: 'phishing', source: 'hagezi_tif' },
+    { entity_value: 'beta.example', category: 'phishing', source: null },
+    { entity_value: 'gamma.example', category: 'phishing', source: 'feed-a' },
+    { entity_value: 'delta.example', category: 'fraud', source: 'scam_vn' },
+    { entity_value: 'aardvark.example', category: 'phishing', source: 'hagezi_tif' },
+    { entity_value: 'alpha-null.example', category: 'phishing', source: '' },
+  ]
+  const forward = buildDomainEntries(rows)
+  const reversed = buildDomainEntries([...rows].reverse())
+  assertEquals(
+    forward.map((e) => `${e.c}|${e.s ?? ''}|${e.d}`),
+    [
+      'fraud|scam_vn|delta.example',
+      'phishing||alpha-null.example',
+      'phishing||beta.example',
+      'phishing|feed-a|gamma.example',
+      'phishing|hagezi_tif|aardvark.example',
+      'phishing|hagezi_tif|alpha.example',
+      'scam|feed-b|zeta.example',
+    ],
+  )
+  assertEquals(JSON.stringify(forward), JSON.stringify(reversed))
 })
