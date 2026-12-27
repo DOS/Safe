@@ -1,5 +1,14 @@
-import { buildPhishingDatabaseEntries, LINKS_URL, runPhishingLinksImport } from "./import-phishing-links.ts";
+import {
+  buildPhishingDatabaseEntries,
+  fetchPhishingDatabaseLinksText,
+  LINKS_MANIFEST_URL,
+  parsePhishingDatabaseManifest,
+  runPhishingLinksImport,
+} from "./import-phishing-links.ts";
 import { type DeltaStore, type FeedLeases, SCRIPT_LEASE_RENEW_EVERY_MS } from "./feed-delta.ts";
+
+const PART1_URL = new URL("phishing-links-ACTIVE1.txt", LINKS_MANIFEST_URL).href;
+const PART2_URL = new URL("phishing-links-ACTIVE2.txt", LINKS_MANIFEST_URL).href;
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -10,6 +19,159 @@ function assertEquals(actual: unknown, expected: unknown): void {
     throw new Error(`Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
   }
 }
+
+async function assertRejects(fn: () => Promise<unknown>, expectedSubstring: string): Promise<void> {
+  let threw: unknown = null;
+  try {
+    await fn();
+  } catch (e) {
+    threw = e;
+  }
+  assert(threw instanceof Error, `Expected rejection with "${expectedSubstring}", got ${threw}`);
+  assert(
+    threw.message.includes(expectedSubstring),
+    `Expected error message containing "${expectedSubstring}", got "${threw.message}"`,
+  );
+}
+
+function assertThrows(fn: () => unknown, expectedSubstring: string): void {
+  let threw: unknown = null;
+  try {
+    fn();
+  } catch (e) {
+    threw = e;
+  }
+  assert(threw instanceof Error, `Expected error with "${expectedSubstring}", got ${threw}`);
+  assert(
+    threw.message.includes(expectedSubstring),
+    `Expected error message containing "${expectedSubstring}", got "${threw.message}"`,
+  );
+}
+
+function manifestFetch(partsBody: string, extra?: (url: string) => Response | undefined): typeof fetch {
+  return (async (input: string | URL | Request) => {
+    const url = String(input);
+    const custom = extra?.(url);
+    if (custom) return custom;
+    if (url === LINKS_MANIFEST_URL) {
+      return new Response("phishing-links-ACTIVE1.txt\nphishing-links-ACTIVE1.txt\n", { status: 200 });
+    }
+    if (url === PART1_URL) {
+      return new Response(partsBody, { status: 200 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+}
+
+Deno.test("parsePhishingDatabaseManifest deduplicates preserving order and ignores blank and # lines", () => {
+  const manifest = [
+    "# Phishing.Database manifest",
+    "",
+    "  phishing-links-ACTIVE1.txt  ",
+    "phishing-links-ACTIVE1.txt",
+    "# comment",
+    "phishing-links-ACTIVE2.txt",
+    "phishing-links-ACTIVE1.txt",
+  ].join("\r\n");
+
+  assertEquals(parsePhishingDatabaseManifest(manifest), [
+    "phishing-links-ACTIVE1.txt",
+    "phishing-links-ACTIVE2.txt",
+  ]);
+});
+
+Deno.test("parsePhishingDatabaseManifest rejects empty manifests and unsafe filenames", () => {
+  assertThrows(() => parsePhishingDatabaseManifest("# only comments\n  \n"), "Empty");
+  assertThrows(() => parsePhishingDatabaseManifest("../phishing-links-ACTIVE1.txt\n"), "Invalid");
+  assertThrows(() => parsePhishingDatabaseManifest("sub/phishing-links-ACTIVE1.txt\n"), "Invalid");
+  assertThrows(() => parsePhishingDatabaseManifest("https://evil.example/a.txt\n"), "Invalid");
+  assertThrows(() => parsePhishingDatabaseManifest("//evil.example/a.txt\n"), "Invalid");
+  assertThrows(() => parsePhishingDatabaseManifest("foo..bar.txt\n"), "Invalid");
+  assertThrows(() => parsePhishingDatabaseManifest(".hidden.txt\n"), "Invalid");
+  assertThrows(() => parsePhishingDatabaseManifest("part1.json\n"), "Invalid");
+  assertThrows(() => parsePhishingDatabaseManifest("part1.txt?x=1\n"), "Invalid");
+  assertThrows(() => parsePhishingDatabaseManifest("part1.txt\npart2.txt\npart3.txt\n", 2), "max parts");
+});
+
+Deno.test("fetchPhishingDatabaseLinksText deduplicates duplicate manifest entries and concatenates multi-part manifests cleanly", async () => {
+  const requested: string[] = [];
+  const fakeFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    requested.push(url);
+    if (url === LINKS_MANIFEST_URL) {
+      return new Response(
+        "# split list\nphishing-links-ACTIVE1.txt\nphishing-links-ACTIVE1.txt\nphishing-links-ACTIVE2.txt\n",
+        { status: 200 },
+      );
+    }
+    if (url === PART1_URL) return new Response("https://a.example/1", { status: 200 }); // no trailing newline
+    if (url === PART2_URL) return new Response("https://b.example/2\n", { status: 200 });
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+
+  const result = await fetchPhishingDatabaseLinksText({ fetch: fakeFetch });
+  assertEquals(result.parts, ["phishing-links-ACTIVE1.txt", "phishing-links-ACTIVE2.txt"]);
+  assertEquals(requested, [LINKS_MANIFEST_URL, PART1_URL, PART2_URL]);
+  assertEquals(result.text, "https://a.example/1\nhttps://b.example/2\n");
+});
+
+Deno.test("fetchPhishingDatabaseLinksText fails closed when any part fails or exceeds byte caps", async () => {
+  // Partial part failure (part 1 OK, part 2 HTTP 404)
+  await assertRejects(
+    () =>
+      fetchPhishingDatabaseLinksText({
+        fetch: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === LINKS_MANIFEST_URL) {
+            return new Response("phishing-links-ACTIVE1.txt\nphishing-links-ACTIVE2.txt\n", { status: 200 });
+          }
+          if (url === PART1_URL) return new Response("https://a.example/1\n", { status: 200 });
+          if (url === PART2_URL) return new Response("not found", { status: 404 });
+          throw new Error(`unexpected fetch ${url}`);
+        }) as typeof fetch,
+      }),
+    "Part fetch failed (phishing-links-ACTIVE2.txt): 404",
+  );
+
+  // Oversized manifest
+  await assertRejects(
+    () =>
+      fetchPhishingDatabaseLinksText({
+        maxManifestBytes: 10,
+        fetch: manifestFetch("https://a.example/1\n"),
+      }),
+    "manifest exceeds 10 byte limit",
+  );
+
+  // Oversized part (streamed without content-length header)
+  await assertRejects(
+    () =>
+      fetchPhishingDatabaseLinksText({
+        maxPartBytes: 10,
+        fetch: manifestFetch("https://a.example/very-long-url\n"),
+      }),
+    "part phishing-links-ACTIVE1.txt exceeds 10 byte limit",
+  );
+
+  // Cumulative total cap exceeded across two parts that each fit maxPartBytes
+  await assertRejects(
+    () =>
+      fetchPhishingDatabaseLinksText({
+        maxPartBytes: 25,
+        maxTotalBytes: 30,
+        fetch: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url === LINKS_MANIFEST_URL) {
+            return new Response("phishing-links-ACTIVE1.txt\nphishing-links-ACTIVE2.txt\n", { status: 200 });
+          }
+          if (url === PART1_URL) return new Response("https://a.example/1\n", { status: 200 }); // 20 bytes
+          if (url === PART2_URL) return new Response("https://b.example/2\n", { status: 200 }); // 20 bytes
+          throw new Error(`unexpected fetch ${url}`);
+        }) as typeof fetch,
+      }),
+    "exceeds 10 byte limit",
+  );
+});
 
 Deno.test("buildPhishingDatabaseEntries normalises URLs, sets match_scope exact, keeps raw_data.feed_url, and deduplicates first-wins", () => {
   const text = [
@@ -68,7 +230,10 @@ Deno.test("runPhishingLinksImport writes a partial sync_log row when delta state
 
     const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
-      if (url === LINKS_URL) {
+      if (url === LINKS_MANIFEST_URL) {
+        return new Response("phishing-links-ACTIVE1.txt\nphishing-links-ACTIVE1.txt\n", { status: 200 });
+      }
+      if (url === PART1_URL) {
         return new Response("https://www.Evil.example/a/?utm_source=x\nhttps://other.example/b\n", { status: 200 });
       }
       if (url.endsWith("/rest/v1/rpc/bulk_upsert_threats")) {
@@ -155,7 +320,10 @@ Deno.test("runPhishingLinksImport writes a failed sync_log row on incomplete upl
 
   const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
-    if (url === LINKS_URL) {
+    if (url === LINKS_MANIFEST_URL) {
+      return new Response("phishing-links-ACTIVE1.txt\n", { status: 200 });
+    }
+    if (url === PART1_URL) {
       return new Response("https://a.example/1\nhttps://b.example/2\n", { status: 200 });
     }
     if (url.endsWith("/rest/v1/rpc/bulk_upsert_threats")) {
@@ -215,7 +383,10 @@ Deno.test("runPhishingLinksImport writes a failed sync_log row, releases lease, 
 
   const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
-    if (url === LINKS_URL) {
+    if (url === LINKS_MANIFEST_URL) {
+      return new Response("phishing-links-ACTIVE1.txt\n", { status: 200 });
+    }
+    if (url === PART1_URL) {
       return new Response("https://one.example/a\nhttps://two.example/b\n", { status: 200 });
     }
     if (url.endsWith("/rest/v1/rpc/bulk_upsert_threats")) {
@@ -312,7 +483,8 @@ Deno.test("runPhishingLinksImport writes a failed sync_log row on empty feed wit
 
   const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
-    if (url === LINKS_URL) return new Response("# empty feed\n", { status: 200 });
+    if (url === LINKS_MANIFEST_URL) return new Response("phishing-links-ACTIVE1.txt\n", { status: 200 });
+    if (url === PART1_URL) return new Response("# empty feed\n", { status: 200 });
     if (url.endsWith("/rest/v1/sync_log")) {
       syncLogs.push(JSON.parse(String(init?.body)));
       return new Response("", { status: 201 });
@@ -361,7 +533,8 @@ Deno.test("runPhishingLinksImport counts an HTTP 200 chunk without retrying when
 
   const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
-    if (url === LINKS_URL) return new Response("https://a.example/1\n", { status: 200 });
+    if (url === LINKS_MANIFEST_URL) return new Response("phishing-links-ACTIVE1.txt\n", { status: 200 });
+    if (url === PART1_URL) return new Response("https://a.example/1\n", { status: 200 });
     if (url.endsWith("/rest/v1/rpc/bulk_upsert_threats")) {
       upsertCalls++;
       const erroredBody = new ReadableStream({
@@ -397,4 +570,67 @@ Deno.test("runPhishingLinksImport counts an HTTP 200 chunk without retrying when
   assertEquals(syncLogs.length, 1);
   assertEquals(syncLogs[0].status, "success");
   assertEquals(syncLogs[0].entries_added, 1);
+});
+
+Deno.test("runPhishingLinksImport writes a failed sync_log row and rethrows when a manifest part fails", async () => {
+  const syncLogs: Record<string, unknown>[] = [];
+  const upserted: unknown[] = [];
+  let released = 0;
+
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url === LINKS_MANIFEST_URL) {
+      return new Response("phishing-links-ACTIVE1.txt\nphishing-links-ACTIVE2.txt\n", { status: 200 });
+    }
+    if (url === PART1_URL) return new Response("https://a.example/1\n", { status: 200 });
+    if (url === PART2_URL) return new Response("error", { status: 503 });
+    if (url.endsWith("/rest/v1/rpc/bulk_upsert_threats")) {
+      upserted.push(JSON.parse(String(init?.body)));
+      return new Response("null", { status: 200 });
+    }
+    if (url.endsWith("/rest/v1/sync_log")) {
+      syncLogs.push(JSON.parse(String(init?.body)));
+      return new Response("", { status: 201 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+
+  await assertRejects(
+    () =>
+      runPhishingLinksImport({
+        supabaseUrl: "https://db.example",
+        supabaseKey: "test-key",
+        fetch: fakeFetch,
+        leases: {
+          acquire: () =>
+            Promise.resolve({
+              held: true,
+              lease: {
+                supported: true,
+                renew: () => Promise.resolve("held"),
+                release: () => {
+                  released++;
+                  return Promise.resolve();
+                },
+              },
+            }),
+        },
+        deltaStore: {
+          load: () => Promise.resolve(null),
+          clear: () => Promise.resolve(true),
+          save: () => Promise.resolve(true),
+        },
+      }),
+    "Part fetch failed (phishing-links-ACTIVE2.txt): 503",
+  );
+
+  assertEquals(upserted.length, 0);
+  assertEquals(released, 1);
+  assertEquals(syncLogs.length, 1);
+  assertEquals(syncLogs[0].source, "phishing_database_links");
+  assertEquals(syncLogs[0].status, "failed");
+  assert(
+    String(syncLogs[0].error).includes("Part fetch failed (phishing-links-ACTIVE2.txt): 503"),
+    String(syncLogs[0].error),
+  );
 });
